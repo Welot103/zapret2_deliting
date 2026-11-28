@@ -1,0 +1,68 @@
+"""Runtime/status helper'ы для страницы логов."""
+
+from __future__ import annotations
+
+from ui.accessibility import set_state_text
+
+
+def render_send_status_label(*, label, text: str, tone: str, theme_tokens) -> None:
+    if label is None:
+        return
+
+    normalized_text = str(text or "")
+    normalized_tone = str(tone or "neutral").strip().lower()
+
+    label.setText(normalized_text)
+    if not normalized_text:
+        label.setStyleSheet("")
+        return
+    set_state_text(label, normalized_text)
+
+    color = theme_tokens.accent_hex
+    if normalized_tone == "error":
+        color = "#f87171" if not theme_tokens.is_light else "#dc2626"
+    label.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+
+def compute_errors_text_height(*, text_edit, min_height: int, max_height: int) -> int:
+    try:
+        document = text_edit.document()
+        is_empty = bool(document.isEmpty())
+    except Exception:
+        is_empty = True
+
+    if is_empty:
+        return min_height
+
+    try:
+        document_height = int(document.size().height())
+    except Exception:
+        document_height = min_height
+
+    frame_height = int(text_edit.frameWidth()) * 2
+    content_padding = 16
+    target_height = document_height + frame_height + content_padding
+    return max(min_height, min(max_height, target_height))
+
+
+def append_errors(*, errors_text, errors_count_label, tr_fn, current_count: int, lines) -> int:
+    lines = list(lines)
+    if not lines:
+        return int(current_count)
+    # Каждая строка добавляется отдельно, как и раньше (Qt сам решает по строке,
+    # обычный это текст или разметка), а счётчик обновляется один раз на пачку.
+    for line in lines:
+        errors_text.append(line)
+    next_count = int(current_count) + len(lines)
+    count_text = tr_fn("page.logs.errors.count", "Ошибок: {count}").format(count=next_count)
+    errors_count_label.setText(count_text)
+    set_state_text(errors_count_label, count_text)
+    return next_count
+
+
+def clear_errors(*, errors_text, errors_count_label, tr_fn) -> int:
+    errors_text.clear()
+    count_text = tr_fn("page.logs.errors.count", "Ошибок: {count}").format(count=0)
+    errors_count_label.setText(count_text)
+    set_state_text(errors_count_label, count_text)
+    return 0

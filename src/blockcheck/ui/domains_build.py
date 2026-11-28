@@ -1,0 +1,86 @@
+"""Build-helper custom domains секции для Blockcheck page."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from qfluentwidgets import FluentIcon
+
+from ui.accessibility import set_control_accessibility, set_state_text
+
+
+@dataclass(slots=True)
+class BlockcheckDomainsWidgets:
+    card: object
+    caption_label: object
+    input_edit: object
+    add_button: object
+    flow_widget: object
+    flow_layout: object
+
+
+def build_blockcheck_domains_ui(
+    *,
+    tr_fn,
+    settings_card_cls,
+    qhbox_layout_cls,
+    qwidget_cls,
+    caption_label_cls,
+    line_edit_cls,
+    push_button_cls,
+    on_add,
+) -> BlockcheckDomainsWidgets:
+    card = settings_card_cls()
+
+    input_row = qhbox_layout_cls()
+    input_row.setSpacing(8)
+
+    caption_label = caption_label_cls(
+        tr_fn("page.blockcheck.custom_domains", "Проверить ещё и свои домены:")
+    )
+    input_row.addWidget(caption_label)
+
+    input_edit = line_edit_cls()
+    input_edit.setPlaceholderText(
+        tr_fn("page.blockcheck.domain_placeholder", "example.com")
+    )
+    set_control_accessibility(
+        input_edit,
+        name="Пользовательский домен для BlockCheck",
+        description="Введите домен, который нужно дополнительно проверить в BlockCheck.",
+    )
+    set_state_text(input_edit, "Пользовательский домен для BlockCheck")
+    input_edit.setFixedHeight(33)
+    input_edit.returnPressed.connect(on_add)
+    input_row.addWidget(input_edit)
+
+    add_button = push_button_cls(
+        tr_fn("page.blockcheck.add_domain", "Добавить"),
+        icon=FluentIcon.ADD,
+    )
+    set_control_accessibility(
+        add_button,
+        name="Добавить домен в BlockCheck",
+        description="Добавляет введённый домен в список проверки BlockCheck.",
+    )
+    set_state_text(add_button, "Добавить домен в BlockCheck")
+    add_button.clicked.connect(on_add)
+    input_row.addWidget(add_button)
+
+    card.add_layout(input_row)
+
+    flow_widget = qwidget_cls()
+    flow_layout = qhbox_layout_cls(flow_widget)
+    flow_layout.setContentsMargins(0, 4, 0, 0)
+    flow_layout.setSpacing(6)
+    flow_layout.addStretch()
+    card.add_widget(flow_widget)
+
+    return BlockcheckDomainsWidgets(
+        card=card,
+        caption_label=caption_label,
+        input_edit=input_edit,
+        add_button=add_button,
+        flow_widget=flow_widget,
+        flow_layout=flow_layout,
+    )

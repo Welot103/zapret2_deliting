@@ -1,0 +1,1013 @@
+# dpi/ui/zapret1_mode/page.py
+"""Zapret 1 mode management page (entry point for zapret1_mode mode)."""
+
+from PyQt6.QtCore import QTimer
+
+from ui.pages.base_page import BasePage
+from settings.mode import EXE_NAME_WINWS1, ZAPRET1_MODE
+from presets.ui.control.zapret1.build import build_winws1_pages_status_section
+from presets.ui.control.zapret1.runtime_helpers import (
+    apply_program_settings_snapshot,
+    apply_status_plan,
+    apply_winws1_pages_language,
+    set_toggle_checked,
+)
+import presets.ui.control.zapret1.runtime_helpers as winws1_page_runtime
+from presets.ui.control.shared_builders import build_last_status_message_card_common
+import presets.ui.control.control_runtime as control_runtime
+from presets.ui.control.control_page_runtime_shared import (
+    apply_last_status_message,
+    apply_running_since,
+    set_enabled_if_changed,
+    set_loading_status_accessibility,
+    set_progress_active_if_changed,
+    set_text_if_changed,
+    set_visible_if_changed,
+)
+from presets.ui.control.windows_features.runtime import ControlPageWindowsFeatureMixin
+from app.state_store import AppUiState, MainWindowStateStore
+from donater.premium_display import premium_display_from_ui_state
+from presets.ui.control.control_page_shared import (
+    FINE_TUNING_BLOCK,
+    LAST_MESSAGE_BLOCK,
+    PROGRAM_SETTINGS_BLOCK,
+    SETTINGS_BLOCK_HEIGHTS,
+    WINDOWS_SETTINGS_BLOCK,
+    ControlPageActionMixin,
+    bind_control_ui_state_store,
+    cleanup_control_page_subscriptions,
+)
+from app.ui_texts import tr as tr_catalog
+from presets.ui.control.quick_actions import build_quick_actions
+from presets.ui.control.top_summary_widget import ControlTopSummaryWidget
+from log.log import log
+
+from ui.widgets.soft_visibility import set_visible_softly
+from qfluentwidgets import (
+    CaptionLabel, StrongBodyLabel,
+    IndeterminateProgressBar, InfoBar,
+    SettingCardGroup, TransparentPushButton,
+)
+
+
+TOP_SUMMARY_PROFILE_RETRY_MS = 750
+TOP_SUMMARY_PROFILE_RETRY_LIMIT = 10
+ADDITIONAL_SETTINGS_PRESET_SWITCH_RELOAD_DELAY_MS = 180
+TOP_SUMMARY_PRESET_SWITCH_RELOAD_DELAY_MS = 180
+
+
+_FINE_TUNING_HEIGHT = 228
+
+
+class Zapret1ModeControlPage(ControlPageWindowsFeatureMixin, ControlPageActionMixin, BasePage):
+    """Страница управления для zapret1_mode."""
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        create_top_summary_worker,
+        create_additional_settings_load_worker,
+        create_additional_settings_save_worker,
+        launch_control,
+        create_program_settings_save_worker,
+        create_program_settings_load_worker,
+        create_program_settings_admin_check_worker,
+        attach_program_settings_runtime,
+        publish_program_settings_snapshot,
+        remember_tray_close_mode,
+        set_status,
+        request_exit,
+        open_folder,
+        open_presets,
+        open_preset_setup,
+        open_premium,
+        open_dpi_settings,
+        create_external_open_url_worker,
+        ui_state_store,
+        start_onboarding_tour,
+    ):
+        super().__init__(
+            "Управление Zapret 1",
+            f"Настройка и запуск Zapret 1 ({EXE_NAME_WINWS1}). В «Мои пресеты» выбирается пресет, "
+            "а в «Настройка пресета» меняются профили и выбранные для них готовые стратегии.",
+            parent,
+            title_key="page.winws1_control.title",
+            subtitle_key="page.winws1_control.subtitle",
+        )
+        self._create_top_summary_worker = create_top_summary_worker
+        self._create_additional_settings_load_worker = create_additional_settings_load_worker
+        self._create_additional_settings_save_worker = create_additional_settings_save_worker
+        self._launch_control = launch_control
+        self._create_program_settings_save_worker = create_program_settings_save_worker
+        self._create_program_settings_load_worker = create_program_settings_load_worker
+        self._create_program_settings_admin_check_worker = create_program_settings_admin_check_worker
+        self._attach_program_settings_runtime_fn = attach_program_settings_runtime
+        self._publish_program_settings_snapshot = publish_program_settings_snapshot
+        self._remember_tray_close_mode = remember_tray_close_mode
+        self._set_status_callback = set_status
+        self._request_exit_callback = request_exit
+        self._open_folder_callback = open_folder
+        self._open_presets_callback = open_presets
+        self._open_preset_setup_callback = open_preset_setup
+        self._open_premium_callback = open_premium
+        self._open_dpi_settings_callback = open_dpi_settings
+        self._create_external_open_url_worker = create_external_open_url_worker
+        self._start_onboarding_tour_callback = start_onboarding_tour
+        self.onboarding_tour_card = None
+        self.quick_actions_title = None
+        self.windows_settings_card = None
+        self.quick_actions_grid = None
+        self._ui_state_store = None
+        self._ui_state_unsubscribe = None
+        self._program_settings_runtime_unsubscribe = None
+        self._cleanup_in_progress = False
+        self._last_known_dpi_running = False
+        self._program_settings_runtime_attached = False
+        self._refresh_runtime = winws1_page_runtime.create_refresh_runtime()
+        self.top_summary = None
+        self.uptime_label = None
+        self.program_settings_card = None
+        self.gui_autostart_toggle = None
+        self.auto_dpi_toggle = None
+        self.tray_close_mode_combo = None
+        self.defender_toggle = None
+        self.max_block_toggle = None
+        self.state_media_block_toggle = None
+        self.discord_restart_toggle = None
+        self.wssize_toggle = None
+        self.debug_log_toggle = None
+        self.additional_settings_card = None
+        self.additional_settings_notice = None
+        self.last_status_message_card = None
+        self.last_status_message_dot = None
+        self.last_status_message_title = None
+        self.last_status_message_label = None
+        # Последнее, что пришло для блока настроек: применяется, когда блок собран.
+        self._program_settings_snapshot = None
+        self._additional_settings_plan = None
+        self.internet_cleanup_card = None
+        self.folder_card = None
+        self.docs_card = None
+        self.git_card = None
+        self._build_ui()
+        self._bind_launch_control()
+        self.bind_ui_state_store(ui_state_store)
+        self._refresh_preset_name()
+
+    def _open_docs(self) -> None:
+        from config.urls import DOCS_URL
+
+        self._request_external_open_url(
+            DOCS_URL,
+            error_title="Документация",
+            error_default="Не удалось открыть документацию: {error}",
+        )
+
+    def _apply_pending_preset_name_refresh(self) -> None:
+        if self._cleanup_in_progress:
+            return
+        if not self.is_page_ready():
+            return
+        try:
+            self._refresh_preset_name()
+        except Exception:
+            pass
+
+    def _startup_can_refresh_top_summary(self) -> bool:
+        return True
+
+    def _build_ui(self):
+        # Статус работы — главный блок страницы: сцена с выключателем наверху.
+        status_widgets = build_winws1_pages_status_section(
+            tr_fn=lambda key, default: tr_catalog(key, language=self._ui_language, default=default),
+            strong_body_label_cls=StrongBodyLabel,
+            caption_label_cls=CaptionLabel,
+            indeterminate_progress_bar_cls=IndeterminateProgressBar,
+            close_button_cls=TransparentPushButton,
+            on_toggle=self._toggle_dpi,
+            on_close=self._stop_and_exit,
+            parent=self,
+        )
+        self.status_card = status_widgets.card
+        self.status_dot = status_widgets.status_dot
+        self.status_title = status_widgets.status_title
+        self.status_desc = status_widgets.status_desc
+        self.close_btn = status_widgets.close_btn
+        self.progress_bar = status_widgets.progress_bar
+        self.loading_label = status_widgets.loading_label
+        self.uptime_label = status_widgets.uptime_label
+        self.add_widget(status_widgets.card)
+        self.add_spacing(16)
+
+        self.top_summary = ControlTopSummaryWidget(
+            language=self._ui_language,
+            mode_value="Zapret 1",
+            initial_icon_delay_ms=250,
+            parent=self.content,
+        )
+        self.top_summary.presetClicked.connect(self._open_presets_callback)
+        self.top_summary.profilesClicked.connect(self._open_preset_setup_page)
+        self.top_summary.modeClicked.connect(self._open_dpi_settings_callback)
+        self.top_summary.premiumClicked.connect(self._open_premium_callback)
+        self.add_widget(self.top_summary)
+
+        # Быстрые действия плитками: обучение, тест соединения, сброс сети, папка, документация.
+        self.add_spacing(24)
+        quick_actions = build_quick_actions(
+            tr_fn=lambda key, default: tr_catalog(key, language=self._ui_language, default=default),
+            text_prefix="page.winws1_control",
+            on_open_onboarding_tour=self._start_onboarding_tour,
+            on_open_internet_cleanup=self._on_internet_cleanup_clicked,
+            on_open_folder=self._open_folder,
+            on_open_docs=self._open_docs,
+            on_open_git=self._open_git,
+            parent=self.content,
+        )
+        self.quick_actions_title = quick_actions.title_label
+        self.quick_actions_grid = quick_actions.grid
+        self.add_widget(self.quick_actions_title)
+        self.add_spacing(12)
+        self.onboarding_tour_card = quick_actions.tour_card
+        self.internet_cleanup_card = quick_actions.internet_cleanup_card
+        self.folder_card = quick_actions.folder_card
+        self.docs_card = quick_actions.docs_card
+        self.git_card = quick_actions.git_card
+        self.add_widget(self.quick_actions_grid)
+
+        self._add_settings_blocks()
+        self._attach_program_settings_runtime()
+        self._schedule_additional_settings_reload(force=True)
+
+    def _add_settings_blocks(self) -> None:
+        """Отводит место под настройки, которые собираются позже страницы.
+
+        Настройки лежат ниже края окна (59% элементов страницы): место под
+        них занято сразу, а сами группы собираются, когда до них долистали,
+        или по одной в паузах — см. ui.block_build. Группа — отдельный блок,
+        чтобы каждая достройка была короче кадра анимации на главной.
+        Всё, что видно при открытии, собрано выше сразу, без таймеров.
+        """
+        for name, build in (
+            (PROGRAM_SETTINGS_BLOCK, self._build_program_settings_block),
+            (WINDOWS_SETTINGS_BLOCK, self._build_windows_settings_block),
+            (FINE_TUNING_BLOCK, self._build_fine_tuning_block),
+            (LAST_MESSAGE_BLOCK, self._build_last_message_block),
+        ):
+            # В Zapret 1 нет карточки «Фейки»: группа тонкой настройки ниже.
+            height = _FINE_TUNING_HEIGHT if name == FINE_TUNING_BLOCK else SETTINGS_BLOCK_HEIGHTS[name]
+            self.add_lazy_block(name, build, estimated_height=height)
+
+    def _build_program_settings_block(self) -> None:
+        from presets.ui.control.zapret1.sections_build import build_program_settings_group
+        from ui.widgets.win11_controls import Win11ComboRow, Win11ToggleRow
+
+        group = build_program_settings_group(
+            tr_fn=lambda key, default: tr_catalog(key, language=self._ui_language, default=default),
+            content_parent=self.content,
+            setting_card_group_cls=SettingCardGroup,
+            win11_toggle_row_cls=Win11ToggleRow,
+            win11_combo_row_cls=Win11ComboRow,
+            on_gui_autostart_toggled=self._on_gui_autostart_toggled,
+            on_auto_dpi_toggled=self._on_auto_dpi_toggled,
+            on_tray_close_mode_changed=self._on_tray_close_mode_changed,
+            on_discord_restart_changed=self._on_discord_restart_changed,
+        )
+        self.program_settings_card = group.card
+        self.gui_autostart_toggle = group.gui_autostart_toggle
+        self.auto_dpi_toggle = group.auto_dpi_toggle
+        self.tray_close_mode_combo = group.tray_close_mode_combo
+        self.discord_restart_toggle = group.discord_restart_toggle
+        self.add_spacing(32)
+        self.add_widget(self.program_settings_card)
+        self._apply_settings_that_came_before_the_block()
+
+    def _build_windows_settings_block(self) -> None:
+        from presets.ui.control.windows_features.build import build_windows_settings_group
+        from ui.widgets.win11_controls import Win11ToggleRow
+
+        group = build_windows_settings_group(
+            tr_fn=lambda key, default: tr_catalog(key, language=self._ui_language, default=default),
+            content_parent=self.content,
+            setting_card_group_cls=SettingCardGroup,
+            win11_toggle_row_cls=Win11ToggleRow,
+            on_defender_toggled=self._on_defender_toggled,
+            on_max_blocker_toggled=self._on_max_blocker_toggled,
+            on_state_media_block_toggled=self._on_state_media_block_toggled,
+        )
+        self.windows_settings_card = group.card
+        self.defender_toggle = group.defender_toggle
+        self.max_block_toggle = group.max_block_toggle
+        self.state_media_block_toggle = group.state_media_block_toggle
+        self.add_spacing(16)
+        self.add_widget(self.windows_settings_card)
+        self._apply_settings_that_came_before_the_block()
+
+    def _build_fine_tuning_block(self) -> None:
+        from presets.ui.control.zapret1.sections_build import build_fine_tuning_group
+        from ui.widgets.win11_controls import Win11ToggleRow
+
+        group = build_fine_tuning_group(
+            tr_fn=lambda key, default: tr_catalog(key, language=self._ui_language, default=default),
+            content_parent=self.content,
+            win11_toggle_row_cls=Win11ToggleRow,
+            on_wssize_toggled=self._on_wssize_toggled,
+            on_debug_log_toggled=self._on_debug_log_toggled,
+        )
+        self.additional_settings_card = group.card
+        self.additional_settings_notice = group.notice
+        self.wssize_toggle = group.wssize_toggle
+        self.debug_log_toggle = group.debug_log_toggle
+        self.add_spacing(16)
+        self.add_widget(self.additional_settings_card)
+        self._apply_settings_that_came_before_the_block()
+
+    def _build_last_message_block(self) -> None:
+        last_message_widgets = build_last_status_message_card_common(
+            tr_fn=lambda key, default: tr_catalog(key, language=self._ui_language, default=default),
+            strong_body_label_cls=StrongBodyLabel,
+            caption_label_cls=CaptionLabel,
+        )
+        self.last_status_message_card = last_message_widgets.card
+        self.last_status_message_dot = last_message_widgets.dot
+        self.last_status_message_title = last_message_widgets.title_label
+        self.last_status_message_label = last_message_widgets.message_label
+        self.add_spacing(16)
+        self.add_widget(self.last_status_message_card)
+        self._refresh_last_status_message()
+
+    def _apply_settings_that_came_before_the_block(self) -> None:
+        """Блок собран позже страницы: настройки могли прийти раньше него."""
+        if self._program_settings_snapshot is not None:
+            self._apply_program_settings_snapshot(self._program_settings_snapshot)
+        if self._additional_settings_plan is not None:
+            self._apply_additional_settings_state(self._additional_settings_plan)
+
+    def _attach_program_settings_runtime(self) -> None:
+        self._attach_program_settings_runtime_fn(
+            self,
+            apply_snapshot_fn=self._apply_program_settings_snapshot,
+        )
+
+    def _apply_program_settings_snapshot(self, snapshot) -> None:
+        if self._cleanup_in_progress:
+            return
+        self._program_settings_snapshot = snapshot
+        apply_program_settings_snapshot(
+            snapshot,
+            auto_dpi_toggle=self.auto_dpi_toggle,
+            gui_autostart_toggle=self.gui_autostart_toggle,
+            tray_close_mode_combo=self.tray_close_mode_combo,
+            defender_toggle=self.defender_toggle,
+            max_block_toggle=self.max_block_toggle,
+            state_media_block_toggle=self.state_media_block_toggle,
+        )
+
+    def _sync_program_settings(self) -> None:
+        self._request_program_settings_load()
+
+    def _on_gui_autostart_toggled(self, enabled: bool) -> None:
+        self._request_program_settings_save("gui_autostart", bool(enabled))
+
+    def _on_auto_dpi_toggled(self, enabled: bool) -> None:
+        self._request_program_settings_save("auto_dpi", bool(enabled))
+
+    def _on_tray_close_mode_changed(self, mode: str) -> None:
+        self._request_program_settings_save("tray_close_mode", str(mode or "normal"))
+
+    def _apply_additional_settings_state(self, plan) -> None:
+        self._additional_settings_plan = plan
+        if self.discord_restart_toggle is not None:
+            self._set_toggle_checked(
+                self.discord_restart_toggle,
+                plan.discord_restart,
+            )
+        if self.wssize_toggle is not None:
+            self._set_toggle_checked(
+                self.wssize_toggle,
+                plan.wssize_enabled,
+            )
+        if self.debug_log_toggle is not None:
+            self._set_toggle_checked(
+                self.debug_log_toggle,
+                plan.debug_log_enabled,
+            )
+
+    def _refresh_additional_settings(self, *, refresh: bool = False) -> None:
+        self._schedule_additional_settings_reload(force=refresh)
+
+    def _apply_pending_additional_settings_refresh(self) -> None:
+        if not self._refresh_runtime.additional_settings_dirty:
+            return
+        if not self.is_page_ready():
+            return
+        self._schedule_additional_settings_reload()
+
+    def _schedule_additional_settings_reload(self, *, force: bool = False) -> None:
+        runtime = self._refresh_runtime
+        if not force and not runtime.additional_settings_dirty:
+            return
+        if not self.isVisible():
+            runtime.additional_settings_dirty = True
+            self.run_when_page_ready(self._apply_pending_additional_settings_refresh)
+            return
+        state = runtime.additional_settings_load_state
+        if state.is_busy():
+            state.pending = True
+            runtime.additional_settings_dirty = True
+            return
+
+        request_id = runtime.next_additional_settings_request_id()
+        runtime.additional_settings_load_runtime.start_qthread_worker(
+            worker_factory=lambda _runtime_request_id: winws1_page_runtime.create_additional_settings_worker(
+                request_id,
+                self._create_additional_settings_load_worker,
+                launch_method=ZAPRET1_MODE,
+                parent=self,
+            ),
+            on_loaded=self._on_additional_settings_loaded,
+            on_finished=self._on_additional_settings_load_worker_finished,
+            loaded_signal_name="loaded",
+        )
+
+    def _on_additional_settings_loaded(self, request_id: int, state: dict) -> None:
+        if not self._refresh_runtime.accept_additional_settings_result(request_id):
+            return
+        if self._refresh_runtime.additional_settings_load_state.has_pending():
+            return
+        plan = winws1_page_runtime.build_additional_settings_state(state if isinstance(state, dict) else {})
+        self._apply_additional_settings_state(plan)
+
+    def _on_additional_settings_load_worker_finished(self, worker) -> None:
+        runtime = self._refresh_runtime
+        if not runtime.accept_worker_finish(worker, "additional_settings_request_id"):
+            return
+        state = runtime.additional_settings_load_state
+        if state.has_pending() and not self._cleanup_in_progress:
+            state.schedule_pending_after_finish(
+                worker,
+                is_current_worker_finish=lambda _runtime, current_worker: runtime.accept_worker_finish(
+                    current_worker,
+                    "additional_settings_request_id",
+                ),
+                single_shot=QTimer.singleShot,
+                run_scheduled=self._run_scheduled_additional_settings_reload_start,
+                clear_pending_before_schedule=True,
+            )
+            return
+        state.pending = False
+
+    def _schedule_additional_settings_reload_start(self) -> None:
+        runtime = self._refresh_runtime
+        state = runtime.additional_settings_load_state
+        if state.start_scheduled:
+            state.pending = True
+            runtime.additional_settings_dirty = True
+            return
+        state.pending = True
+        try:
+            state.schedule_start(QTimer.singleShot, self._run_scheduled_additional_settings_reload_start)
+        except Exception:
+            self._run_scheduled_additional_settings_reload_start()
+
+    def _run_scheduled_additional_settings_reload_start(self) -> None:
+        runtime = self._refresh_runtime
+        state = runtime.additional_settings_load_state
+        was_scheduled = bool(state.start_scheduled)
+        pending = state.take_pending_for_scheduled_start(
+            cleanup_in_progress=self.__dict__.get("_cleanup_in_progress", False),
+        )
+        if pending is False and not was_scheduled:
+            return
+        self._schedule_additional_settings_reload(force=True)
+
+    def _schedule_additional_settings_reload_after_preset_switch(self) -> None:
+        runtime = self._refresh_runtime
+        runtime.additional_settings_dirty = True
+        try:
+            runtime.schedule_additional_settings_preset_switch_reload(
+                parent=self,
+                delay_ms=ADDITIONAL_SETTINGS_PRESET_SWITCH_RELOAD_DELAY_MS,
+                callback=self._run_scheduled_additional_settings_reload_after_preset_switch,
+            )
+        except Exception:
+            self._run_scheduled_additional_settings_reload_after_preset_switch()
+
+    def _run_scheduled_additional_settings_reload_after_preset_switch(self) -> None:
+        runtime = self._refresh_runtime
+        pending = runtime.additional_settings_preset_switch_reload_state.take_pending_for_scheduled_start(
+            cleanup_in_progress=self.__dict__.get("_cleanup_in_progress", False),
+        )
+        if not pending:
+            return
+        if self.__dict__.get("_cleanup_in_progress", False):
+            return
+        if not runtime.additional_settings_dirty:
+            return
+        if not self.isVisible():
+            self.run_when_page_ready(self._apply_pending_additional_settings_refresh)
+            return
+        self._schedule_additional_settings_reload(force=True)
+
+    def _refresh_preset_name(self) -> None:
+        self._request_top_summary_worker()
+
+    def _schedule_top_summary_reload_after_preset_switch(self) -> None:
+        runtime = self._refresh_runtime
+        try:
+            runtime.schedule_top_summary_preset_switch_reload(
+                parent=self,
+                delay_ms=TOP_SUMMARY_PRESET_SWITCH_RELOAD_DELAY_MS,
+                callback=self._run_scheduled_top_summary_reload_after_preset_switch,
+            )
+        except Exception:
+            self._run_scheduled_top_summary_reload_after_preset_switch()
+
+    def _run_scheduled_top_summary_reload_after_preset_switch(self) -> None:
+        runtime = self._refresh_runtime
+        pending = runtime.top_summary_preset_switch_reload_state.take_pending_for_scheduled_start(
+            cleanup_in_progress=self.__dict__.get("_cleanup_in_progress", False),
+        )
+        if not pending:
+            return
+        if self.__dict__.get("_cleanup_in_progress", False):
+            return
+        if not self.isVisible():
+            self.run_when_page_ready(self._apply_pending_preset_name_refresh)
+            return
+        self._request_top_summary_worker()
+
+    def _schedule_top_summary_profile_retry(self) -> None:
+        if self._cleanup_in_progress:
+            return
+        runtime = self._refresh_runtime
+        state = runtime.top_summary_profile_retry_state
+        if state.start_scheduled:
+            return
+        retry_count = int(getattr(runtime, "top_summary_profile_retry_count", 0) or 0)
+        if retry_count >= TOP_SUMMARY_PROFILE_RETRY_LIMIT:
+            return
+        runtime.top_summary_profile_retry_count = retry_count + 1
+        state.pending = True
+
+        def _single_shot(_delay: int, callback) -> None:
+            QTimer.singleShot(TOP_SUMMARY_PROFILE_RETRY_MS, callback)
+
+        try:
+            state.schedule_start(
+                _single_shot,
+                self._retry_top_summary_profile_count,
+                pending_when_already_scheduled=True,
+            )
+        except Exception:
+            self._retry_top_summary_profile_count()
+
+    def _retry_top_summary_profile_count(self) -> None:
+        pending = self._refresh_runtime.top_summary_profile_retry_state.take_pending_for_scheduled_start(
+            cleanup_in_progress=self.__dict__.get("_cleanup_in_progress", False),
+        )
+        if not pending:
+            return
+        if self._cleanup_in_progress:
+            return
+        self._refresh_top_summary()
+
+    def _request_top_summary_worker(self) -> None:
+        runtime = self._refresh_runtime
+        state = runtime.top_summary_state
+        if state.is_busy():
+            state.pending = True
+            return
+
+        request_id = runtime.next_top_summary_request_id()
+        runtime.top_summary_runtime.start_qthread_worker(
+            worker_factory=lambda _runtime_request_id: self._create_top_summary_worker(
+                request_id,
+                parent=self,
+            ),
+            on_loaded=self._on_top_summary_loaded,
+            on_failed=self._on_top_summary_failed,
+            on_finished=self._on_top_summary_worker_finished,
+        )
+
+    def _on_top_summary_loaded(self, request_id: int, state) -> None:
+        runtime = self._refresh_runtime
+        if request_id != runtime.top_summary_request_id or self._cleanup_in_progress:
+            return
+        if runtime.top_summary_state.has_pending():
+            return
+        summary = self.top_summary
+        if summary is None:
+            return
+        preset_text = str(getattr(state, "preset_text", "") or "").strip()
+        summary.set_preset(
+            preset_text
+            or tr_catalog("page.winws1_control.preset.not_selected", language=self._ui_language, default="Не выбран")
+        )
+        profile_count = getattr(state, "profile_count", None)
+        profiles_visible_setter = getattr(summary, "set_profiles_visible", None)
+        if callable(profiles_visible_setter):
+            profiles_visible_setter(bool(getattr(state, "profile_tab_visible", True)))
+        summary.set_profile_count(profile_count)
+        profile_icons_setter = getattr(summary, "set_profile_icons", None)
+        if callable(profile_icons_setter):
+            profile_icons_setter(getattr(state, "profile_icons", ()))
+        if profile_count is None:
+            self._schedule_top_summary_profile_retry()
+        else:
+            runtime.top_summary_profile_retry_count = 0
+            runtime.top_summary_profile_retry_state.reset()
+
+    def _on_top_summary_failed(self, request_id: int, error: str) -> None:
+        if request_id != self._refresh_runtime.top_summary_request_id or self._cleanup_in_progress:
+            return
+        log(f"Не удалось обновить сводку Zapret 1: {error}", "WARNING")
+
+    def _on_top_summary_worker_finished(self, worker) -> None:
+        runtime = self._refresh_runtime
+        runtime.top_summary_state.schedule_pending_after_finish(
+            worker,
+            is_current_worker_finish=lambda _runtime, current_worker: runtime.accept_worker_finish(
+                current_worker,
+                "top_summary_request_id",
+            ),
+            single_shot=QTimer.singleShot,
+            run_scheduled=self._run_scheduled_top_summary_worker_start,
+            cleanup_in_progress=bool(self._cleanup_in_progress),
+        )
+
+    def _schedule_top_summary_worker_start(self) -> None:
+        runtime = self._refresh_runtime
+        if self._cleanup_in_progress:
+            return
+        runtime.top_summary_state.pending = True
+        runtime.top_summary_state.schedule_start(
+            QTimer.singleShot,
+            self._run_scheduled_top_summary_worker_start,
+            cleanup_in_progress=bool(self._cleanup_in_progress),
+            pending_when_already_scheduled=True,
+        )
+
+    def _run_scheduled_top_summary_worker_start(self) -> None:
+        runtime = self._refresh_runtime
+        pending = runtime.top_summary_state.take_pending_for_scheduled_start(
+            cleanup_in_progress=bool(self._cleanup_in_progress)
+        )
+        if not pending:
+            return
+        if runtime.top_summary_runtime.is_running():
+            runtime.top_summary_state.pending = True
+            return
+        self._request_top_summary_worker()
+
+    def _refresh_top_summary(self, state: AppUiState | None = None) -> None:
+        summary = self.top_summary
+        if summary is None:
+            return
+        snapshot = state
+        if snapshot is None and self._ui_state_store is not None:
+            try:
+                snapshot = self._ui_state_store.snapshot()
+            except Exception:
+                snapshot = None
+        self._apply_top_summary_premium(snapshot)
+        self._request_top_summary_worker()
+
+    def _apply_top_summary_premium(self, state: AppUiState | None = None) -> None:
+        summary = self.top_summary
+        if summary is None:
+            return
+        summary.set_premium(premium_display_from_ui_state(state))
+
+    def _on_discord_restart_changed(self, enabled: bool) -> None:
+        self._request_additional_settings_save("discord_restart", bool(enabled), launch_method=ZAPRET1_MODE)
+
+    def _on_wssize_toggled(self, enabled: bool) -> None:
+        self._request_additional_settings_save("wssize", bool(enabled), launch_method=ZAPRET1_MODE)
+
+    def _on_debug_log_toggled(self, enabled: bool) -> None:
+        self._request_additional_settings_save("debug_log", bool(enabled), launch_method=ZAPRET1_MODE)
+
+    def _request_additional_settings_save(self, setting: str, enabled: bool, *, launch_method: str) -> None:
+        runtime = self._refresh_runtime
+        runtime.mark_additional_settings_written()
+        state = runtime.additional_settings_save_state
+        if state.is_busy():
+            runtime.queue_additional_settings_save(setting, bool(enabled), launch_method)
+            return
+        self._start_additional_settings_save_worker(setting, enabled, launch_method=launch_method)
+
+    def _start_additional_settings_save_worker(self, setting: str, enabled: bool, *, launch_method: str) -> None:
+        runtime = self._refresh_runtime
+        request_id = runtime.next_additional_settings_save_request_id()
+        runtime.additional_settings_save_runtime.start_qthread_worker(
+            worker_factory=lambda _runtime_request_id: self._create_additional_settings_save_worker(
+                request_id,
+                setting=setting,
+                enabled=bool(enabled),
+                parent=self,
+            ),
+            on_loaded=self._on_additional_settings_save_finished,
+            on_failed=self._on_additional_settings_save_failed,
+            on_finished=self._on_additional_settings_save_worker_finished,
+            loaded_signal_name="saved",
+        )
+
+    def _on_additional_settings_save_finished(self, request_id: int, _setting: str, _enabled: bool) -> None:
+        if request_id != self._refresh_runtime.additional_settings_save_request_id:
+            return
+
+    def _on_additional_settings_save_failed(self, request_id: int, _setting: str, error: str) -> None:
+        if request_id != self._refresh_runtime.additional_settings_save_request_id:
+            return
+        if self._refresh_runtime.additional_settings_save_state.has_pending():
+            return
+        InfoBar.warning(title="Ошибка", content=f"Не удалось сохранить настройку: {error}", parent=self.window())
+
+    def _on_additional_settings_save_worker_finished(self, worker) -> None:
+        runtime = self._refresh_runtime
+        state = runtime.additional_settings_save_state
+        state.schedule_next_after_finish(
+            worker,
+            is_current_worker_finish=lambda _runtime, current_worker: runtime.accept_worker_finish(
+                current_worker,
+                "additional_settings_save_request_id",
+            ),
+            single_shot=QTimer.singleShot,
+            start=lambda item: self._run_scheduled_additional_settings_save_start(
+                str(item[0]),
+                bool(item[1]),
+                launch_method=str(item[2]),
+            ),
+            queue_item=lambda item: runtime.queue_additional_settings_save(
+                str(item[0]),
+                bool(item[1]),
+                str(item[2]),
+                front=True,
+            ),
+            is_cleanup_in_progress=lambda: bool(getattr(self, "_cleanup_in_progress", False)),
+        )
+
+    def _schedule_additional_settings_save_start(self, setting: str, enabled: bool, *, launch_method: str) -> None:
+        runtime = self._refresh_runtime
+        state = runtime.additional_settings_save_state
+        item = (str(setting or ""), bool(enabled), str(launch_method or ""))
+        try:
+            state.schedule_start(
+                item,
+                QTimer.singleShot,
+                lambda pending: self._run_scheduled_additional_settings_save_start(
+                    str(pending[0]),
+                    bool(pending[1]),
+                    launch_method=str(pending[2]),
+                ),
+                queue_item=lambda pending: runtime.queue_additional_settings_save(
+                    str(pending[0]),
+                    bool(pending[1]),
+                    str(pending[2]),
+                    front=True,
+                ),
+                is_cleanup_in_progress=lambda: bool(getattr(self, "_cleanup_in_progress", False)),
+            )
+        except Exception:
+            self._run_scheduled_additional_settings_save_start(
+                str(setting or ""),
+                bool(enabled),
+                launch_method=str(launch_method or ""),
+            )
+
+    def _run_scheduled_additional_settings_save_start(
+        self,
+        setting: str,
+        enabled: bool,
+        *,
+        launch_method: str,
+    ) -> None:
+        self._refresh_runtime.additional_settings_save_state.start_scheduled = False
+        if self.__dict__.get("_cleanup_in_progress", False):
+            return
+        self._start_additional_settings_save_worker(
+            str(setting or ""),
+            bool(enabled),
+            launch_method=str(launch_method or ""),
+        )
+
+    def _open_preset_setup_page(self) -> None:
+        self._open_preset_setup_callback()
+
+    def _busy_phrase_for(self, text: str) -> str:
+        sticky = self.__dict__.get("_busy_phrase")
+        if sticky is None:
+            from ui.fun_phrases import StickyPhrase
+
+            sticky = self.__dict__["_busy_phrase"] = StickyPhrase()
+        return sticky.busy(text, self.__dict__.get("_ui_language"))
+
+    def set_loading(self, loading: bool, text: str = ""):
+        set_progress_active_if_changed(self.progress_bar, loading)
+        set_visible_softly(self.progress_bar, loading)
+        set_visible_softly(self.loading_label, loading and bool(text))
+        # На экране — фраза повеселее; для программ чтения с экрана и для
+        # логики остаётся точный служебный текст.
+        set_text_if_changed(self.loading_label, self._busy_phrase_for(text) if loading else text)
+        set_loading_status_accessibility(self.loading_label, active=loading, text=text)
+        self.status_dot.set_click_locked(loading)
+        set_enabled_if_changed(self.close_btn, not loading)
+
+    def bind_ui_state_store(self, store: MainWindowStateStore) -> None:
+        bind_control_ui_state_store(
+            self,
+            store,
+            callback=self._on_ui_state_changed,
+            fields={
+                "launch_phase",
+                "launch_running",
+                "launch_running_since",
+                "launch_busy",
+                "launch_busy_text",
+                "launch_last_error",
+                "last_status_message",
+                "current_strategy_summary",
+                "active_preset_revision",
+                "preset_content_revision",
+                "subscription_known",
+                "subscription_is_premium",
+                "subscription_days_remaining",
+            },
+        )
+
+    def _on_ui_state_changed(self, state: AppUiState, changed_fields: frozenset[str]) -> None:
+        if self._cleanup_in_progress:
+            return
+        changed = set(changed_fields or ())
+        runtime = self.__dict__.get("_refresh_runtime")
+        preset_apply_busy = bool(
+            getattr(state, "launch_busy", False)
+            and "Применяем пресет" in str(getattr(state, "launch_busy_text", "") or "")
+        )
+        if "active_preset_revision" in changed and runtime is not None:
+            runtime.additional_settings_dirty = True
+            if preset_apply_busy:
+                runtime.queue_top_summary_preset_apply_reload()
+                runtime.queue_additional_settings_preset_apply_reload()
+            else:
+                try:
+                    self._schedule_top_summary_reload_after_preset_switch()
+                except Exception:
+                    pass
+                self._schedule_additional_settings_reload_after_preset_switch()
+        top_summary_data_changed = (
+            not changed
+            or "current_strategy_summary" in changed
+            or "preset_content_revision" in changed
+        )
+        top_summary_premium_changed = bool(
+            changed & {"subscription_known", "subscription_is_premium", "subscription_days_remaining"}
+        )
+        runtime_status_changed = (
+            not changed
+            or bool(changed & {
+                "launch_phase",
+                "launch_running",
+                "launch_running_since",
+                "launch_busy",
+                "launch_busy_text",
+                "launch_last_error",
+            })
+        )
+        strategy_changed = not changed or "current_strategy_summary" in changed
+        if top_summary_data_changed:
+            self._refresh_top_summary(state)
+        elif top_summary_premium_changed:
+            self._apply_top_summary_premium(state)
+        if runtime_status_changed:
+            self.set_loading(bool(state.launch_busy), str(state.launch_busy_text or ""))
+            if runtime is not None and not preset_apply_busy:
+                if runtime.take_top_summary_preset_apply_reload():
+                    self._schedule_top_summary_reload_after_preset_switch()
+                if runtime.take_additional_settings_preset_apply_reload():
+                    self._schedule_additional_settings_reload_after_preset_switch()
+        if not changed or "last_status_message" in changed:
+            self._refresh_last_status_message(state)
+        if runtime_status_changed:
+            self.update_status(
+                state.launch_phase or ("running" if state.launch_running else "stopped"),
+                str(state.launch_last_error or ""),
+            )
+            apply_running_since(self.__dict__.get("uptime_label"), state)
+        if strategy_changed:
+            self.update_strategy(str(state.current_strategy_summary or ""))
+
+    def _refresh_last_status_message(self, state: AppUiState | None = None) -> None:
+        if self.last_status_message_label is None or self.last_status_message_dot is None:
+            return
+        if state is None:
+            store = self._ui_state_store
+            try:
+                state = store.snapshot() if store is not None else None
+            except Exception:
+                state = None
+        message = getattr(state, "last_status_message", "") if state is not None else ""
+        apply_last_status_message(
+            str(message or ""),
+            message_label=self.last_status_message_label,
+            message_dot=self.last_status_message_dot,
+            empty_text=tr_catalog(
+                "page.control.last_message.empty",
+                language=self._ui_language,
+                default="Пока нет новых сообщений",
+            ),
+        )
+
+    def _get_current_dpi_runtime_state(self) -> tuple[str, str]:
+        """Берёт текущую фазу DPI из общего store, а не из видимости кнопок."""
+        store = self._ui_state_store
+        if store is not None:
+            try:
+                snapshot = store.snapshot()
+                plan = control_runtime.resolve_runtime_state(
+                    snapshot_state=snapshot,
+                    last_known_dpi_running=self._last_known_dpi_running,
+                )
+                return plan.phase, plan.last_error
+            except Exception:
+                pass
+        plan = control_runtime.resolve_runtime_state(
+            snapshot_state=None,
+            last_known_dpi_running=bool(getattr(self, "_last_known_dpi_running", False)),
+        )
+        return plan.phase, plan.last_error
+
+    def update_status(self, state: str | bool, last_error: str = ""):
+        plan = control_runtime.build_status_plan(
+            state=state,
+            last_error=last_error,
+            language=self._ui_language,
+        )
+        self._last_known_dpi_running = plan.phase == "running"
+        apply_status_plan(
+            plan,
+            status_title=self.status_title,
+            status_desc=self.status_desc,
+            status_dot=self.status_dot,
+            close_btn=self.close_btn,
+        )
+
+    def update_strategy(self, name: str):
+        _ = name
+
+    def update_current_strategy(self, name: str):
+        _ = name
+
+    def set_ui_language(self, language: str) -> None:
+        super().set_ui_language(language)
+        # Перевод обращается ко всем карточкам настроек.
+        self.ensure_all_blocks()
+        if self.uptime_label is not None:
+            self.uptime_label.set_language(self._ui_language)
+        if self.top_summary is not None:
+            self.top_summary.set_language(self._ui_language)
+            self._refresh_top_summary()
+        if self.last_status_message_title is not None:
+            self.last_status_message_title.setText(
+                tr_catalog(
+                    "page.control.last_message.title",
+                    language=self._ui_language,
+                    default="Последнее сообщение",
+                )
+            )
+            self._refresh_last_status_message()
+        apply_winws1_pages_language(
+            language=self._ui_language,
+            close_btn=self.close_btn,
+            program_settings_card=self.program_settings_card,
+            auto_dpi_toggle=self.auto_dpi_toggle,
+            gui_autostart_toggle=self.gui_autostart_toggle,
+            tray_close_mode_combo=self.tray_close_mode_combo,
+            defender_toggle=self.defender_toggle,
+            max_block_toggle=self.max_block_toggle,
+            state_media_block_toggle=self.state_media_block_toggle,
+            internet_cleanup_card=self.internet_cleanup_card,
+            folder_card=self.folder_card,
+            docs_card=self.docs_card,
+            git_card=self.git_card,
+            tour_card=self.onboarding_tour_card,
+            quick_actions_title=self.quick_actions_title,
+            windows_settings_card=self.windows_settings_card,
+            additional_settings_card=self.additional_settings_card,
+            additional_settings_notice=self.additional_settings_notice,
+            discord_restart_toggle=self.discord_restart_toggle,
+            wssize_toggle=self.wssize_toggle,
+            debug_log_toggle=self.debug_log_toggle,
+            refresh_preset_name=self._refresh_preset_name,
+            get_current_dpi_runtime_state=self._get_current_dpi_runtime_state,
+            update_status=self.update_status,
+        )
+
+    def cleanup(self) -> None:
+        self._cleanup_in_progress = True
+        self._refresh_runtime.stop_workers(log_fn=log)
+        self._stop_defender_admin_check_worker()
+        self._stop_internet_cleanup_worker()
+        self._stop_external_open_url_worker()
+        cleanup_control_page_subscriptions(self)

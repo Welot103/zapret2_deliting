@@ -1,0 +1,77 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class TrayWindowPort:
+    """Узкий доступ трея к главному окну."""
+
+    _window: Any
+
+    def prompt_console_command(self):
+        from PyQt6.QtWidgets import QInputDialog, QLineEdit
+
+        return QInputDialog.getText(
+            self._window,
+            "Консоль",
+            "Введите команду:",
+            QLineEdit.EchoMode.Normal,
+            "",
+        )
+
+    def ui_language(self) -> str:
+        try:
+            from ui.navigation.text_sync import resolve_ui_language
+            from ui.window_ui_session import get_window_ui_session
+
+            session = get_window_ui_session(self._window)
+            if session is not None:
+                return str(session.ui_language or "")
+            return str(resolve_ui_language(self._window) or "")
+        except Exception:
+            return ""
+
+    def is_visible(self) -> bool:
+        try:
+            return bool(self._window.isVisible())
+        except Exception:
+            return False
+
+    def persist_geometry(self) -> None:
+        try:
+            from ui.window_adapter import persist_window_geometry
+
+            persist_window_geometry(self._window)
+        except Exception as exc:
+            from log.log import log
+
+            log(f"Ошибка сохранения геометрии окна: {exc}", "ERROR")
+
+    def release_input_interaction_states(self) -> None:
+        from ui.window_adapter import release_input_interaction_states
+
+        release_input_interaction_states(self._window)
+
+    def hide(self) -> None:
+        from ui.window_adapter import hide_window
+
+        hide_window(self._window)
+
+    def show(self) -> None:
+        from ui.window_adapter import show_window
+
+        show_window(self._window)
+
+    def request_exit(self, *, stop_dpi: bool) -> None:
+        from ui.window_adapter import request_exit
+
+        request_exit(self._window, stop_dpi=bool(stop_dpi))
+
+
+def build_tray_window_port(window) -> TrayWindowPort:
+    return TrayWindowPort(window)
+
+
+__all__ = ["TrayWindowPort", "build_tray_window_port"]
